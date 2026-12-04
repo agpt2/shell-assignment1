@@ -10,10 +10,13 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <limits.h>
+#include <ctype.h>
 
 ///Constants for array sizes, defined for clarity and code readability
 #define MAX_LINE 1024
 #define MAX_ARGS 128
+#define MAX_COMMANDS (MAX_LINE / 2)
 #define MAX_PROMPT_LEN 256
 #define MAX_DIR_LEN (MAX_PROMPT_LEN - 6)
 
@@ -27,6 +30,14 @@ enum ArgIndex
     ARG_3,
 };
 
+enum TokenType
+{
+    TOKEN_WORD,
+    TOKEN_REDIRECT_IN,
+    TOKEN_REDIRECT_OUT,
+    TOKEN_REDIRECT_APPEND
+};
+
 ///With inline functions, the compiler replaces the function call 
 ///with the actual function code;
 ///inline improves speed and readability; meant for short functions (a few lines).
@@ -37,22 +48,37 @@ static inline void reap()
 }
 
 ///Shell I/O and related functions (add more as appropriate)
-void read_command_line(char line[]);
+void read_command_line(char line[], char lwd[]);
 void construct_shell_prompt(char shell_prompt[]);
-void parse_command(char line[], char *args[], int *argsc);
+int parse_command(char line[], char *args[], int *argsc,
+                  enum TokenType types[]);
 
 ///Child functions (add more as appropriate)
-void child(char *args[], int argsc);
+void child(char *args[], int argsc, int input_pipe[], int output_pipe[]);
+void child_with_redirection(char *args[], int argsc, enum TokenType types[],
+                            int input_pipe[], int output_pipe[]);
 
 ///Program launching functions (add more as appropriate)
-void launch_program(char *args[], int argsc);
-int command_with_redirection(char *args[], int argsc);
-void launch_program_with_redirection(char *args[], int argsc);
-void child_with_output_redirected(char *args[], int i);
-void child_with_input_redirected(char *args[], int i);
+pid_t launch_program(char *args[], int argsc,
+                     int input_pipe[], int output_pipe[]);
+int command_with_redirection(char line[]);
+pid_t launch_program_with_redirection(char *args[], int argsc,
+                                      enum TokenType types[],
+                                      int input_pipe[], int output_pipe[]);
+int child_with_output_redirected(char *filename, int append);
+int child_with_input_redirected(char *filename);
 
 void init_lwd(char lwd[]);
-int is_cd(char *args[], int argsc);
+int is_cd(char line[]);
 void run_cd(char *args[], int argsc, char lwd[]);
 
+int command_with_pipe(char line[]);
+int split_pipeline(char line[], char *commands[], int capacity);
+void launch_pipeline(char *commands[], int count);
+void execute_command(char line[], char lwd[]);
+void run_batch(char line[], char lwd[]);
+int is_subshell(char line[]);
+char *get_subshell_command(char line[], char **redirections);
+extern char shell_path[PATH_MAX];
+pid_t launch_subshell(char line[], int input_pipe[], int output_pipe[]);
 #endif
