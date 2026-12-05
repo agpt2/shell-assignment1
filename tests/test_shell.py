@@ -128,6 +128,13 @@ class ShellTests(unittest.TestCase):
         self.equivalent('((echo hello) | tr a-z A-Z) | wc -w')
         self.equivalent('pwd; (cd txt; (cd ..; pwd); pwd); pwd')
 
+    def test_subshell_inherits_previous_directory(self):
+        command = 'cd txt; (cd -; pwd; (cd -; pwd) | cat; pwd); pwd'
+        code, out, err = self.invoke([self.binary, '-c', command], self.actual)
+        root = str(self.actual)
+        txt = str(self.actual / 'txt')
+        self.assertEqual((code, out.splitlines(), err), (0, [root, txt, root, txt], ''))
+
     def test_subshell_redirections(self):
         self.equivalent('(echo hello)>out; cat out')
         self.equivalent('(cat)<txt/phrases.txt>out; cat out')
@@ -240,6 +247,105 @@ class ShellTests(unittest.TestCase):
             ]
             with self.subTest(case=case):
                 self.equivalent(r"printf '<%s>\n' " + " ".join(words))
+
+    def test_command_and_batch_exit_statuses(self):
+        for command in ["true", "false", "true; false", "false; true",
+                        "false; ", "", "   ", "sh -c 'exit 7'",
+                        "cd txt", "false > out"]:
+            with self.subTest(command=command):
+                self.equivalent(command)
+
+    def test_glob_arguments(self):
+        for folder in (self.actual, self.reference):
+            for name in ["a.c", "b.c", "a b.c", ".hidden.c", "file*1.c",
+                         "file*2.c", "file12.c", "q?1.c", "back\\1.c"]:
+                (folder / name).touch()
+        for words in [
+            "*.c", "a?.c file[12]?.c", ".[h]*", "txt/*.txt", "*/*.txt",
+            r'''*.c "*.c" '*.c' \*.c''', r'''"file*"?.c q\??.c''',
+            r'''back\\?.c''', '"absent*"?.c',
+        ]:
+            with self.subTest(words=words):
+                self.equivalent(r"printf '<%s>\n' " + words)
+
+    def test_globbing_at_execution(self):
+        self.equivalent("touch later.c; echo *.c")
+        self.equivalent("cd t?t; pwd; cd dir*; pwd")
+        self.equivalent("(cd txt; (cat *.txt)) | sort | wc -l")
+        self.equivalent("cat txt/*.txt | grep burn | cat txt/phr*.txt")
+        for folder in (self.actual, self.reference):
+            (folder / "run-me").symlink_to("/bin/echo")
+        self.equivalent("./run-* command-name-expanded")
+
+    def test_glob_redirection_filename_is_literal(self):
+        (self.actual / "existing.out").write_text("keep me")
+        cmd = "(echo txt/*.txt) >*.out; echo again >>*.out; cat <*.out"
+        code, out, err = self.invoke([self.binary, "-c", cmd], self.actual)
+        expected = "txt/phrases.txt txt/with space.txt\nagain\n"
+        self.assertEqual((code, out, err), (0, expected, ""))
+        self.assertEqual((self.actual / "*.out").read_text(), expected)
+        self.assertEqual((self.actual / "existing.out").read_text(), "keep me")
+
+    def test_glob_argument_limit(self):
+        for i in range(126):
+            (self.actual / f"match{i:03}").touch()
+        run = lambda cmd: self.invoke([self.binary, "-c", cmd], self.actual)
+        code, out, err = run("echo match*")
+        self.assertEqual((code, len(out.split()), err), (0, 126, ""))
+        (self.actual / "match126").touch()
+        for cmd in ["echo match*", "touch marker | echo match*"]:
+            code, out, err = run(cmd)
+            self.assertNotEqual(code, 0)
+            self.assertEqual(out, "")
+            self.assertIn("Too many command tokens", err)
+        self.assertFalse((self.actual / "marker").exists())
+
+    def test_pipeline_and_subshell_exit_statuses(self):
+        for command in ["false | true", "true | false",
+                        "sleep 0.1 | false", "false | sleep 0.1",
+                        "(false)", "( (sh -c 'exit 7') )",
+                        "(false) > out", "true | (false)",
+                        "(false); echo continued"]:
+            with self.subTest(command=command):
+                self.equivalent(command)
+
+    def test_error_exit_statuses(self):
+        cases = [("s3_missing_command_872", 127),
+                 ("cd missing", 1), ("cd txt logs", 1),
+                 ("cd missing > out", 1), ("echo hi > missing/out", 1),
+                 ("cd missing | cat", 0), ("echo hi | cd missing", 1),
+                 ('echo "unterminated', 2), ("echo hi |", 2)]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                code, out, err = self.invoke(
+                    [self.binary, "-c", command], self.actual
+                )
+                self.assertEqual(code, expected)
+                self.assertTrue(err)
+
+        blocked = self.actual / "not-executable"
+        blocked.write_text("echo should not run\n")
+        blocked.chmod(0o644)
+        code, out, err = self.invoke(
+            [self.binary, "-c", "./not-executable"], self.actual
+        )
+        self.assertEqual(code, 126)
+        self.assertTrue(err)
+
+    def test_signal_exit_status(self):
+        code, out, err = self.invoke(
+            [self.binary, "-c", "sh -c 'kill -TERM $$'"], self.actual
+        )
+        self.assertEqual(code, 128 + signal.SIGTERM)
+
+    def test_interactive_shell_survives_failed_command(self):
+        code, out, err = self.invoke(
+            [self.binary], self.actual, "false\necho STILL_RUNNING\nexit\n"
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("STILL_RUNNING", out)
+        self.assertEqual(err, "")
+
 
 
 if __name__ == "__main__":

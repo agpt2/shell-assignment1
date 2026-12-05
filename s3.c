@@ -1,33 +1,71 @@
 #include "s3.h"
+#include <glob.h>
 
+enum ArgIndex
+{
+    ARG_PROGNAME,
+    ARG_1,
+    ARG_2,
+    ARG_3,
+};
 
-//prints the shell prompt
-void construct_shell_prompt(char shell_prompt[])
+enum TokenType
+{
+    TOKEN_WORD,
+    TOKEN_REDIRECT_IN,
+    TOKEN_REDIRECT_OUT,
+    TOKEN_REDIRECT_APPEND
+};
+
+static int child_with_output_redirected(char *filename, int append);
+static int child_with_input_redirected(char *filename);
+static int run_cd(char *args[], int argsc, char previous_dir[]);
+static int is_subshell(char line[]);
+static char *get_subshell_command(char line[], char **redirections);
+
+static int reap(pid_t pid)
+{
+    if (pid <= 0) {
+        return pid == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+
+    int status;
+    while (waitpid(pid, &status, 0) == -1) {
+        if (errno != EINTR) {
+            perror("waitpid");
+            return EXIT_FAILURE;
+        }
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return EXIT_FAILURE;
+}
+
+static void construct_shell_prompt(char shell_prompt[])
 {
     char cwd[MAX_DIR_LEN];
 
-    //if doesnt fetch cwd return an error and just print without current directory
     if (getcwd(cwd, sizeof(cwd)) == NULL) {
         perror("getcwd");
         strcpy(shell_prompt, "[s3]$ ");
         return;
     }
 
-    //print current working directory and 's3'
-    snprintf(shell_prompt, MAX_PROMPT_LEN, "[%s s3]$ ", cwd);
+    int max_display_path = MAX_PROMPT_LEN - sizeof("[ s3]$ ");
+    snprintf(shell_prompt, MAX_PROMPT_LEN, "[%.*s s3]$ ", max_display_path, cwd);
 }
 
-///Prints a shell prompt and reads input from the user
-void read_command_line(char line[], char lwd[])
+void read_command_line(char line[])
 {
-    // Retain the scaffold's lwd parameter; the prompt gets cwd directly.
-    (void)lwd;
     char shell_prompt[MAX_PROMPT_LEN];
     construct_shell_prompt(shell_prompt);
     printf("%s", shell_prompt);
     fflush(stdout);
 
-    ///See man page of fgets(...)
     if (fgets(line, MAX_LINE, stdin) == NULL) {
         if (feof(stdin)) {
             putchar('\n');
@@ -45,6 +83,7 @@ void read_command_line(char line[], char lwd[])
         return;
     }
 
+    // A full buffer may hold an exact-length line. Check the next byte before discarding it.
     int next = fgetc(stdin);
 
     if (next != '\n' && next != EOF) {
@@ -69,13 +108,13 @@ static int backslash_escapes(char quote, char next)
             next == '"' || next == '\\' || next == '\n');
 }
 
-// Find syntax only outside quotes and groups, validating the whole line first.
+// Count top-level separators and store as many positions as fit.
 static int scan_line(char line[], const char *operators,
-                     char **separator, char **group_end)
+                     char *separators[], int separator_capacity, char **group_end)
 {
     char quote = '\0';
     int depth = 0;
-    char *first_separator = NULL;
+    int separator_count = 0;
     char *first_group_end = NULL;
 
     for (char *p = line; *p != '\0'; p++) {
@@ -115,9 +154,11 @@ static int scan_line(char line[], const char *operators,
             fprintf(stderr, "Unsupported operator: '&'\n");
             return -1;
         }
-        else if (depth == 0 && first_separator == NULL &&
-                 strchr(operators, *p) != NULL) {
-            first_separator = p;
+        else if (depth == 0 && strchr(operators, *p) != NULL) {
+            if (separator_count < separator_capacity) {
+                separators[separator_count] = p;
+            }
+            separator_count++;
         }
     }
 
@@ -130,13 +171,10 @@ static int scan_line(char line[], const char *operators,
         return -1;
     }
 
-    if (separator != NULL) {
-        *separator = first_separator;
-    }
     if (group_end != NULL) {
         *group_end = first_group_end;
     }
-    return 0;
+    return separator_count;
 }
 
 static enum TokenType redirection_type(char *text)
@@ -167,18 +205,131 @@ static int add_token(char *args[], enum TokenType types[], int *argsc,
     return 0;
 }
 
-int parse_command(char line[], char *args[], int *argsc,
-                  enum TokenType types[])
+// Ordinary arguments point into the input buffer. Keep copies of glob matches until launch.
+struct MatchedPaths {
+    char *names[MAX_ARGS];
+    int count;
+};
+
+static void free_matched_paths(struct MatchedPaths *paths)
+{
+    for (int i = 0; i < paths->count; i++) {
+        free(paths->names[i]);
+    }
+}
+
+static int add_matches(const char *pattern, char *word, char *args[],
+                       enum TokenType types[], int *argsc, struct MatchedPaths *paths)
+{
+    glob_t matches = {0};
+    int result = glob(pattern, 0, NULL, &matches);
+    if (result == GLOB_NOMATCH) {
+        globfree(&matches);
+        return add_token(args, types, argsc, word, TOKEN_WORD);
+    }
+    if (result != 0) {
+        fprintf(stderr, "Could not expand pattern: %s\n", word);
+        globfree(&matches);
+        return -1;
+    }
+    if (matches.gl_pathc > (size_t)(MAX_ARGS - 1 - *argsc)) {
+        fprintf(stderr, "Too many command tokens after globbing: maximum %d\n", MAX_ARGS - 1);
+        globfree(&matches);
+        return -1;
+    }
+
+    for (size_t i = 0; i < matches.gl_pathc; i++) {
+        char *name = strdup(matches.gl_pathv[i]);
+        if (name == NULL) {
+            perror("strdup");
+            globfree(&matches);
+            return -1;
+        }
+        paths->names[paths->count++] = name;
+        add_token(args, types, argsc, name, TOKEN_WORD);
+    }
+    globfree(&matches);
+    return 0;
+}
+
+struct ParsedWord {
+    char *text;  // NULL when only a backslash-newline was consumed.
+    int has_wildcard;
+};
+
+static struct ParsedWord read_word(char **input, char **output, char *pattern)
+{
+    char *read = *input;
+    char *write = *output;
+    char *start = write;
+    struct ParsedWord word = {0};
+    char *pattern_end = pattern;
+    char quote = '\0';
+
+    while (*read != '\0') {
+        if (quote == '\0' &&
+            (isspace((unsigned char)*read) ||
+             strchr("<>();|&", *read) != NULL)) {
+            break;
+        }
+
+        char c = *read++;
+        int literal = quote != '\0';
+        if (c == '\\' && backslash_escapes(quote, *read)) {
+            c = *read++;
+            if (c == '\n') {
+                continue;
+            }
+            literal = 1;
+        }
+        else if ((c == '\'' || c == '"') && (quote == '\0' || quote == c)) {
+            quote = quote == '\0' ? c : '\0';
+            word.text = start;
+            continue;
+        }
+
+        *write++ = c;
+        word.text = start;
+        if (pattern != NULL) {
+            if (literal && strchr("\\*?[]-!^", c) != NULL) {
+                *pattern_end++ = '\\';
+            }
+            if (!literal && strchr("*?[", c) != NULL) {
+                word.has_wildcard = 1;
+            }
+            *pattern_end++ = c;
+        }
+    }
+
+    if (pattern != NULL) {
+        *pattern_end = '\0';
+    }
+    *input = read;
+    *output = write;
+    return word;
+}
+
+static int parse_words(char line[], char *args[], int *argsc,
+                       enum TokenType types[], struct MatchedPaths *paths)
 {
     char *read = line;
     char *write = line;
     *argsc = 0;
     args[0] = NULL;
 
-    if (scan_line(line, "", NULL, NULL) == -1) {
+    if (scan_line(line, "", NULL, 0, NULL) == -1) {
         return -1;
     }
 
+    // Reuse one pattern buffer. A literal character may need a preceding backslash.
+    char *pattern = NULL;
+    if (paths != NULL && strpbrk(line, "*?[") != NULL) {
+        pattern = malloc(2 * strlen(line) + 1);
+        if (pattern == NULL) {
+            perror("malloc");
+            return -1;
+        }
+    }
     while (*read != '\0') {
         while (isspace((unsigned char)*read)) {
             read++;
@@ -196,43 +347,7 @@ int parse_command(char line[], char *args[], int *argsc,
             continue;
         }
 
-        char *word = write;
-        char quote = '\0';
-        int word_started = 0;
-
-        while (*read != '\0') {
-            if (quote == '\0' &&
-                (isspace((unsigned char)*read) ||
-                 strchr("<>();|&", *read) != NULL)) {
-                break;
-            }
-
-            if (*read == '\\' && backslash_escapes(quote, read[1])) {
-                if (read[1] != '\n') {
-                    *write++ = read[1];
-                    word_started = 1;
-                }
-                read += 2;
-            }
-            else if (*read == '\'' || *read == '"') {
-                if (quote == '\0') {
-                    quote = *read;
-                    word_started = 1;
-                }
-                else if (quote == *read) {
-                    quote = '\0';
-                }
-                else {
-                    *write++ = *read;
-                    word_started = 1;
-                }
-                read++;
-            }
-            else {
-                *write++ = *read++;
-                word_started = 1;
-            }
-        }
+        struct ParsedWord word = read_word(&read, &write, pattern);
 
         if (*read != '\0' && strchr("();|&", *read) != NULL) {
             fprintf(stderr, "Syntax error: unexpected '%c'\n", *read);
@@ -251,9 +366,15 @@ int parse_command(char line[], char *args[], int *argsc,
             }
         }
 
-        if (word_started) {
+        if (word.text != NULL) {
             *write++ = '\0';
-            if (add_token(args, types, argsc, word, TOKEN_WORD) == -1) {
+            int filename = *argsc > 0 && types[*argsc - 1] != TOKEN_WORD;
+            if (word.has_wildcard && !filename) {
+                if (add_matches(pattern, word.text, args, types, argsc, paths) == -1) {
+                    goto invalid;
+                }
+            }
+            else if (add_token(args, types, argsc, word.text, TOKEN_WORD) == -1) {
                 goto invalid;
             }
         }
@@ -265,12 +386,19 @@ int parse_command(char line[], char *args[], int *argsc,
     }
 
     args[*argsc] = NULL;
+    free(pattern);
     return 0;
 
 invalid:
+    free(pattern);
     args[0] = NULL;
     *argsc = 0;
     return -1;
+}
+
+static int parse_command(char line[], char *args[], int *argsc, enum TokenType types[])
+{
+    return parse_words(line, args, argsc, types, NULL);
 }
 
 static void connect_child_pipes(int input_pipe[], int output_pipe[])
@@ -302,60 +430,9 @@ static void connect_child_pipes(int input_pipe[], int output_pipe[])
     }
 }
 
-///Launch related functions
-void child(char *args[], int argsc, int input_pipe[], int output_pipe[])
+static int command_with_redirection(char line[])
 {
-    connect_child_pipes(input_pipe, output_pipe);
-
-    if (argsc == 0) {
-        _exit(EXIT_SUCCESS);
-    }
-
-    if (strcmp(args[ARG_PROGNAME], "exit") == 0) {
-        _exit(EXIT_SUCCESS);
-    }
-    if (strcmp(args[ARG_PROGNAME], "cd") == 0) {
-        char lwd[MAX_DIR_LEN];
-        init_lwd(lwd);
-        run_cd(args, argsc, lwd);
-        _exit(EXIT_SUCCESS);
-    }
-
-    execvp(args[ARG_PROGNAME], args);
-    perror("execvp failed");
-    _exit(EXIT_FAILURE);
-}
-
-pid_t launch_program(char *args[], int argsc,
-                     int input_pipe[], int output_pipe[])
-{
-    if (argsc == 0) {
-        return 0;
-    }
-
-    if (input_pipe == NULL && output_pipe == NULL &&
-        strcmp(args[ARG_PROGNAME], "exit") == 0) {
-        exit(EXIT_SUCCESS);
-    }
-
-    fflush(stdout);
-    pid_t pid = fork();
-
-    if (pid == -1) {
-        perror("fork");
-    }
-    else if (pid == 0) {
-        child(args, argsc, input_pipe, output_pipe);
-        _exit(EXIT_FAILURE);
-    }
-
-    return pid;
-}
-
-int command_with_redirection(char line[])
-{
-    char *operator = NULL;
-    return scan_line(line, "<>", &operator, NULL) == 0 && operator != NULL;
+    return scan_line(line, "<>", NULL, 0, NULL) > 0;
 }
 
 static int validate_redirections(int argsc, enum TokenType types[])
@@ -373,12 +450,9 @@ static int validate_redirections(int argsc, enum TokenType types[])
     return 0;
 }
 
+// Command preparation has already validated the redirection syntax.
 static int apply_redirections(char *args[], int *argsc, enum TokenType types[])
 {
-    if (validate_redirections(*argsc, types) == -1) {
-        return -1;
-    }
-
     int words = 0;
 
     for (int i = 0; i < *argsc; i++) {
@@ -403,24 +477,39 @@ static int apply_redirections(char *args[], int *argsc, enum TokenType types[])
     return 0;
 }
 
-void child_with_redirection(char *args[], int argsc, enum TokenType types[],
-                            int input_pipe[], int output_pipe[])
+static void child(char *args[], int argsc, enum TokenType types[],
+           int input_pipe[], int output_pipe[])
 {
+    // An explicit redirection takes precedence over the pipe at that end.
     connect_child_pipes(input_pipe, output_pipe);
-
-    if (apply_redirections(args, &argsc, types) == -1) {
+    if (types != NULL && apply_redirections(args, &argsc, types) == -1) {
         _exit(EXIT_FAILURE);
     }
 
-    child(args, argsc, NULL, NULL);
+    if (argsc == 0) {
+        _exit(EXIT_SUCCESS);
+    }
+
+    if (strcmp(args[ARG_PROGNAME], "exit") == 0) {
+        _exit(EXIT_SUCCESS);
+    }
+    if (strcmp(args[ARG_PROGNAME], "cd") == 0) {
+        char previous_dir[MAX_DIR_LEN];
+        init_previous_dir(previous_dir);
+        _exit(run_cd(args, argsc, previous_dir));
+    }
+
+    execvp(args[ARG_PROGNAME], args);
+    int error = errno;
+    perror("execvp failed");
+    _exit(error == ENOENT ? 127 : 126);
 }
 
-pid_t launch_program_with_redirection(char *args[], int argsc,
-                                      enum TokenType types[],
-                                      int input_pipe[], int output_pipe[])
+static pid_t launch_program(char *args[], int argsc, enum TokenType types[],
+                     int input_pipe[], int output_pipe[])
 {
-    if (argsc == 0 || validate_redirections(argsc, types) == -1) {
-        return -1;
+    if (argsc == 0) {
+        return 0;
     }
 
     fflush(stdout);
@@ -430,14 +519,14 @@ pid_t launch_program_with_redirection(char *args[], int argsc,
         perror("fork");
     }
     else if (pid == 0) {
-        child_with_redirection(args, argsc, types, input_pipe, output_pipe);
+        child(args, argsc, types, input_pipe, output_pipe);
         _exit(EXIT_FAILURE);
     }
 
     return pid;
 }
 
-int child_with_output_redirected(char *filename, int append)
+static int child_with_output_redirected(char *filename, int append)
 {
     int flags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
     int fd = open(filename, flags, 0666);
@@ -460,7 +549,7 @@ int child_with_output_redirected(char *filename, int append)
     return 0;
 }
 
-int child_with_input_redirected(char *filename)
+static int child_with_input_redirected(char *filename)
 {
     int fd = open(filename, O_RDONLY);
 
@@ -469,7 +558,6 @@ int child_with_input_redirected(char *filename)
         return -1;
     }
 
-    /* Make standard input refer to the file. */
     if (dup2(fd, STDIN_FILENO) == -1) {
         perror("dup2 failed");
         close(fd);
@@ -496,141 +584,116 @@ static int program_is(char *args[], int argsc, enum TokenType types[],
     return 0;
 }
 
-static void execute_builtin(char *args[], int argsc,
-                            enum TokenType types[], char lwd[])
+static int execute_builtin(char *args[], int argsc,
+                            enum TokenType types[], char previous_dir[])
 {
     fflush(stdout);
+    // A redirected cd runs in the parent. Restore its streams before the next command.
     int saved_input = dup(STDIN_FILENO);
     if (saved_input == -1) {
         perror("dup input");
-        return;
+        return EXIT_FAILURE;
     }
     int saved_output = dup(STDOUT_FILENO);
     if (saved_output == -1) {
         perror("dup output");
         close(saved_input);
-        return;
+        return EXIT_FAILURE;
     }
 
+    int status = EXIT_FAILURE;
     if (apply_redirections(args, &argsc, types) == 0 && argsc > 0) {
         if (strcmp(args[ARG_PROGNAME], "exit") == 0) {
             exit(EXIT_SUCCESS);
         }
-        run_cd(args, argsc, lwd);
+        status = run_cd(args, argsc, previous_dir);
     }
 
     fflush(stdout);
     if (dup2(saved_input, STDIN_FILENO) == -1) {
         perror("restore input");
+        status = EXIT_FAILURE;
     }
     if (dup2(saved_output, STDOUT_FILENO) == -1) {
         perror("restore output");
+        status = EXIT_FAILURE;
     }
     close(saved_input);
     close(saved_output);
+    return status;
 }
 
-void init_lwd(char lwd[]){
-    if (getcwd(lwd, MAX_DIR_LEN) == NULL) {
+void init_previous_dir(char previous_dir[])
+{
+    if (getcwd(previous_dir, MAX_DIR_LEN) == NULL) {
         perror("getcwd failed");
         exit(EXIT_FAILURE);
     }   
 }
 
-int is_cd(char line[])
-{
-    char *copy = strdup(line);
-    if (copy == NULL) {
-        perror("strdup");
-        return -1;
-    }
-
-    char *args[MAX_ARGS];
-    enum TokenType types[MAX_ARGS];
-    int argsc;
-    int result = parse_command(copy, args, &argsc, types);
-    if (result == 0) {
-        result = program_is(args, argsc, types, "cd");
-    }
-    free(copy);
-    return result;
-}
-
-
-void run_cd(char *args[], int argsc, char lwd[])
+static int run_cd(char *args[], int argsc, char previous_dir[])
 {
     char cwd[MAX_DIR_LEN];
     const char *destination;
 
     if (argsc > 2) {
         fprintf(stderr, "cd: too many arguments\n");
-        return;
+        return EXIT_FAILURE;
     }
-    //plain cd
     if (argsc == 1) {
-        destination = getenv("HOME");  // cd
+        destination = getenv("HOME");
         if (destination == NULL) {
             fprintf(stderr, "cd: HOME is not set\n");
-            return;
+            return EXIT_FAILURE;
         }
     }
     else if (strcmp(args[1], "-") == 0) {
-        destination = lwd;              // cd -
+        destination = previous_dir;
     }
     else {
-        destination = args[1];          // cd txt, cd .., etc.
+        destination = args[1];
     }
 
     if (getcwd(cwd, sizeof(cwd)) == NULL) {
         perror("getcwd");
-        return;
+        return EXIT_FAILURE;
     }
 
     if (chdir(destination) == -1) {
         perror("cd");
-        return;
+        return EXIT_FAILURE;
     }
 
-    strcpy(lwd, cwd);
+    strcpy(previous_dir, cwd);
+    return EXIT_SUCCESS;
 }
 
-int command_with_pipe(char line[])
+static int split_pipeline(char line[], char *commands[], int capacity)
 {
-    char *separator = NULL;
-    return scan_line(line, "|", &separator, NULL) == 0 && separator != NULL;
-}
-int split_pipeline(char line[], char *commands[], int capacity)
-{
-    int count = 0;
-    char *start = line;
+    char *separators[MAX_COMMANDS - 1];
+    int pipe_count = scan_line(line, "|", separators, MAX_COMMANDS - 1, NULL);
+    if (pipe_count == -1) {
+        return -1;
+    }
+    if (pipe_count >= MAX_COMMANDS || pipe_count + 1 >= capacity) {
+        fprintf(stderr, "Error: Too many commands in pipeline\n");
+        return -1;
+    }
 
-    while (1) {
-        char *separator = NULL;
-        if (scan_line(start, "|", &separator, NULL) == -1) {
-            return -1;
+    commands[0] = line;
+    for (int i = 0; i < pipe_count; i++) {
+        *separators[i] = '\0';
+        commands[i + 1] = separators[i] + 1;
+    }
+
+    int count = pipe_count + 1;
+    if (pipe_count > 0) {
+        for (int i = 0; i < count; i++) {
+            if (commands[i][strspn(commands[i], " \t")] == '\0') {
+                fprintf(stderr, "Error: Empty command in pipeline\n");
+                return -1;
+            }
         }
-
-        if (separator != NULL) {
-            *separator = '\0';
-        }
-
-        if (start[strspn(start, " \t")] == '\0') {
-            fprintf(stderr, "Error: Empty command in pipeline\n");
-            return -1;
-        }
-
-        if (count >= capacity - 1) {
-            fprintf(stderr, "Error: Too many commands in pipeline\n");
-            return -1;
-        }
-
-        commands[count++] = start;
-
-        if (separator == NULL) {
-            break;
-        }
-
-        start = separator + 1;
     }
 
     commands[count] = NULL;
@@ -638,7 +701,7 @@ int split_pipeline(char line[], char *commands[], int capacity)
 }
 
 static int parse_subshell(char line[], char *args[], int *argsc,
-                          enum TokenType types[])
+                          enum TokenType types[], char previous_dir[])
 {
     char *redirections;
     char *command = get_subshell_command(line, &redirections);
@@ -665,49 +728,69 @@ static int parse_subshell(char line[], char *args[], int *argsc,
     }
 
     args[0] = shell_path;
-    args[1] = "-c";
+    args[1] = "--subshell";
     args[2] = command;
-    types[0] = types[1] = types[2] = TOKEN_WORD;
+    args[3] = previous_dir;
+    types[0] = types[1] = types[2] = types[3] = TOKEN_WORD;
     for (int i = 0; i < tail_count; i++) {
-        args[i + 3] = tail_args[i];
-        types[i + 3] = tail_types[i];
+        args[i + 4] = tail_args[i];
+        types[i + 4] = tail_types[i];
     }
-    *argsc = tail_count + 3;
+    *argsc = tail_count + 4;
     args[*argsc] = NULL;
     return 0;
 }
 
-static int validate_pipeline_stage(char line[])
+struct PreparedCommand {
+    // A subshell also carries its inherited previous directory.
+    char *args[MAX_ARGS + 1];
+    enum TokenType types[MAX_ARGS + 1];
+    int argsc;
+    int redirected;
+    struct MatchedPaths matches;
+};
+
+static int prepare_command(char line[], struct PreparedCommand *cmd, char previous_dir[])
 {
-    char *copy = strdup(line);
-    if (copy == NULL) {
-        perror("strdup");
+    cmd->redirected = command_with_redirection(line);
+    if (is_subshell(line)) {
+        // The child shell will expand its own command string in its own directory.
+        return parse_subshell(line, cmd->args, &cmd->argsc, cmd->types, previous_dir);
+    }
+    if (parse_words(line, cmd->args, &cmd->argsc, cmd->types, &cmd->matches) == -1) {
         return -1;
     }
-
-    char *args[MAX_ARGS];
-    enum TokenType types[MAX_ARGS];
-    int argsc;
-    int result = is_subshell(copy)
-               ? parse_subshell(copy, args, &argsc, types)
-               : parse_command(copy, args, &argsc, types);
-    if (result == 0) {
-        result = validate_redirections(argsc, types);
-    }
-    free(copy);
-    return result;
+    return validate_redirections(cmd->argsc, cmd->types);
 }
 
-void launch_pipeline(char *commands[], int count)
+static pid_t launch_prepared(struct PreparedCommand *cmd, int input[], int output[])
 {
+    return launch_program(cmd->args, cmd->argsc, cmd->redirected ? cmd->types : NULL,
+                          input, output);
+}
+
+static int launch_pipeline(char *commands[], int count, char previous_dir[])
+{
+    struct PreparedCommand *stages = calloc(count, sizeof(*stages));
+    if (stages == NULL) {
+        perror("calloc");
+        return EXIT_FAILURE;
+    }
+    // Catch a malformed later stage before an earlier one can create an output file.
     for (int i = 0; i < count; i++) {
-        if (validate_pipeline_stage(commands[i]) == -1) {
-            return;
+        if (prepare_command(commands[i], &stages[i], previous_dir) == -1) {
+            for (int j = 0; j <= i; j++) {
+                free_matched_paths(&stages[j].matches);
+            }
+            free(stages);
+            return 2;
         }
     }
 
     int previous_pipe[2] = {-1, -1};
+    pid_t children[MAX_COMMANDS];
     int launched = 0;
+    int launch_failed = 0;
 
     for (int i = 0; i < count; i++) {
         int pipefd[2] = {-1, -1};
@@ -715,35 +798,16 @@ void launch_pipeline(char *commands[], int count)
 
         if (has_next && pipe(pipefd) == -1) {
             perror("pipe");
+            launch_failed = 1;
             break;
         }
 
         int *input_pipe = previous_pipe[0] == -1 ? NULL : previous_pipe;
         int *output_pipe = has_next ? pipefd : NULL;
-        pid_t pid;
-
-        if (is_subshell(commands[i])) {
-            pid = launch_subshell(commands[i], input_pipe, output_pipe);
-        }
-        else {
-            char *args[MAX_ARGS];
-            enum TokenType types[MAX_ARGS];
-            int argsc;
-            int redirected = command_with_redirection(commands[i]);
-
-            if (parse_command(commands[i], args, &argsc, types) == -1) {
-                pid = -1;
-            }
-            else if (redirected) {
-                pid = launch_program_with_redirection(args, argsc, types,
-                                                      input_pipe, output_pipe);
-            }
-            else {
-                pid = launch_program(args, argsc, input_pipe, output_pipe);
-            }
-        }
+        pid_t pid = launch_prepared(&stages[i], input_pipe, output_pipe);
 
         if (pid == -1) {
+            launch_failed = 1;
             if (has_next) {
                 close(pipefd[0]);
                 close(pipefd[1]);
@@ -753,7 +817,7 @@ void launch_pipeline(char *commands[], int count)
         }
 
         if (pid > 0) {
-            launched++;
+            children[launched++] = pid;
         }
 
         if (previous_pipe[0] != -1) {
@@ -771,108 +835,99 @@ void launch_pipeline(char *commands[], int count)
         close(previous_pipe[0]);
     }
 
-    for (int i = 0; i < launched; i++) {
-        reap();
+    for (int i = 0; i < count; i++) {
+        free_matched_paths(&stages[i].matches);
     }
+    free(stages);
+
+    int status = EXIT_SUCCESS;
+    // Wait for every stage, but use the final stage's status.
+    for (int i = 0; i < launched; i++) {
+        status = reap(children[i]);
+    }
+    return launch_failed ? EXIT_FAILURE : status;
 }
 
-void execute_command(char line[], char lwd[])
+static int execute_command(char line[], char previous_dir[])
 {
-    char *args[MAX_ARGS];
-    enum TokenType types[MAX_ARGS];
-    int argsc;
-
-    if (scan_line(line, "", NULL, NULL) == -1) {
-        return;
+    char *commands[MAX_COMMANDS + 1];
+    int count = split_pipeline(line, commands, MAX_COMMANDS + 1);
+    if (count == -1) {
+        return 2;
     }
 
-    if (command_with_pipe(line)) {
-        char *commands[MAX_COMMANDS + 1];
-        int count = split_pipeline(line, commands, MAX_COMMANDS + 1);
-
-        if (count == -1) {
-            return;
+    if (count > 1) {
+        return launch_pipeline(commands, count, previous_dir);
+    }
+    struct PreparedCommand cmd = {0};
+    int status = 2;
+    if (prepare_command(line, &cmd, previous_dir) == 0) {
+        int cd = program_is(cmd.args, cmd.argsc, cmd.types, "cd");
+        int exit_builtin = program_is(cmd.args, cmd.argsc, cmd.types, "exit");
+        if (cmd.redirected && (cd || exit_builtin)) {
+            status = execute_builtin(cmd.args, cmd.argsc, cmd.types, previous_dir);
         }
-
-        launch_pipeline(commands, count);
-        return;
-    }
-    if (is_subshell(line)) {
-        if (launch_subshell(line, NULL, NULL) > 0) {
-            reap();
+        else if (exit_builtin) {
+            exit(EXIT_SUCCESS);
         }
-
-        return;
-    }
-
-    int cd = is_cd(line);
-    int redirected = command_with_redirection(line);
-    if (cd == -1) {
-        return;
-    }
-
-    if (cd) {
-        if (parse_command(line, args, &argsc, types) == -1) {
-            return;
-        }
-        if (redirected) {
-            execute_builtin(args, argsc, types, lwd);
+        else if (cd) {
+            status = run_cd(cmd.args, cmd.argsc, previous_dir);
         }
         else {
-            run_cd(args, argsc, lwd);
+            status = reap(launch_prepared(&cmd, NULL, NULL));
         }
     }
-    else if (redirected) {
-        if (parse_command(line, args, &argsc, types) == -1) {
-            return;
-        }
-        if (program_is(args, argsc, types, "exit")) {
-            execute_builtin(args, argsc, types, lwd);
-        }
-        else if (launch_program_with_redirection(args, argsc, types,
-                                                 NULL, NULL) > 0) {
-            reap();
-        }
-    }
-    else {
-        if (parse_command(line, args, &argsc, types) == -1) {
-            return;
-        }
-        if (launch_program(args, argsc, NULL, NULL) > 0) {
-            reap();
-        }
-    }
+    free_matched_paths(&cmd.matches);
+    return status;
 }
 
-void run_batch(char line[], char lwd[])
+int run_batch(char line[], char previous_dir[])
 {
-    if (scan_line(line, "", NULL, NULL) == -1) {
-        return;
+    // Count all semicolons to bound the number of top-level separators.
+    int capacity = 0;
+    for (const char *p = line; *p != '\0'; p++) {
+        if (*p == ';') {
+            capacity++;
+        }
+    }
+
+    char **separators = NULL;
+    if (capacity > 0) {
+        separators = malloc((size_t)capacity * sizeof(*separators));
+        if (separators == NULL) {
+            perror("malloc");
+            return EXIT_FAILURE;
+        }
+    }
+
+    int count = scan_line(line, ";", separators, capacity, NULL);
+    if (count == -1) {
+        free(separators);
+        return 2;
     }
 
     char *start = line;
+    int status = EXIT_SUCCESS;
 
-    while (1) {
-        char *separator = NULL;
-        if (scan_line(start, ";", &separator, NULL) == -1) {
-            return;
+    for (int i = 0; i <= count; i++) {
+        if (i < count) {
+            *separators[i] = '\0';
         }
 
-        if (separator != NULL) {
-            *separator = '\0';
+        // Empty items (including a trailing semicolon) keep the last status.
+        if (start[strspn(start, " \t\r\n")] != '\0') {
+            status = execute_command(start, previous_dir);
         }
 
-        execute_command(start, lwd);
-
-        if (separator == NULL) {
-            break;
+        if (i < count) {
+            start = separators[i] + 1;
         }
-
-        start = separator + 1;
     }
+    free(separators);
+    return status;
 }
 
-int is_subshell(char line[])
+static int is_subshell(char line[])
 {
     while (isspace((unsigned char)*line)) {
         line++;
@@ -880,7 +935,7 @@ int is_subshell(char line[])
     return *line == '(';
 }
 
-char *get_subshell_command(char line[], char **redirections)
+static char *get_subshell_command(char line[], char **redirections)
 {
     if (!is_subshell(line)) {
         return NULL;
@@ -891,7 +946,7 @@ char *get_subshell_command(char line[], char **redirections)
         start++;
     }
     char *end = NULL;
-    if (scan_line(start, "", NULL, &end) == -1) {
+    if (scan_line(start, "", NULL, 0, &end) == -1) {
         return NULL;
     }
 
@@ -924,19 +979,4 @@ char *get_subshell_command(char line[], char **redirections)
     }
     *end = '\0';
     return start + 1;
-}
-pid_t launch_subshell(char line[], int input_pipe[], int output_pipe[])
-{
-    char *args[MAX_ARGS];
-    enum TokenType types[MAX_ARGS];
-    int argsc;
-    if (parse_subshell(line, args, &argsc, types) == -1) {
-        return -1;
-    }
-
-    if (argsc != 3) {
-        return launch_program_with_redirection(args, argsc, types,
-                                                input_pipe, output_pipe);
-    }
-    return launch_program(args, 3, input_pipe, output_pipe);
 }
